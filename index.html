@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>全問正解アシスタント (スマホ対応版)</title>
+  <!-- 高速OCRライブラリ (Tesseract.js) -->
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background-color: #000; color: #fff; font-family: sans-serif; overflow: hidden; }
+    
+    /* カメラ映像 */
+    #video { width: 100vw; height: 100vh; object-fit: cover; }
+    
+    /* 認識用ガイド枠 (画面中央上部) */
+    .roi-box {
+      position: absolute;
+      top: 15%; left: 10%; width: 80%; height: 40%;
+      border: 3px solid #00ff00;
+      box-shadow: 0 0 10px #00ff00;
+      pointer-events: none;
+    }
+    
+    /* 判定結果・回答表示エリア（最下部） */
+    .answer-panel {
+      position: absolute;
+      bottom: 0; left: 0; width: 100%;
+      background: rgba(0, 0, 0, 0.85);
+      padding: 15px;
+      text-align: center;
+      border-top: 2px solid #333;
+    }
+    .read-text { font-size: 12px; color: #aaa; margin-bottom: 5px; height: 16px; overflow: hidden; }
+    .ans-text { font-size: 28px; font-weight: bold; color: #ffff00; }
+    
+    /* スタートボタン */
+    #start-btn {
+      position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+      padding: 15px 30px; font-size: 18px; font-weight: bold;
+      background: #00ff00; border: none; borderRadius: 8px; color: #000;
+      z-index: 10;
+    }
+  </style>
+</head>
+<body>
+
+  <button id="start-btn" onclick="startApp()">カメラ起動・スタート</button>
+  <video id="video" autoplay playsinline muted></video>
+  <div class="roi-box"></div>
+
+  <div class="answer-panel">
+    <div id="read-text" class="read-text">文字読み取り準備中...</div>
+    <div id="ans-text" class="ans-text">カメラをかざしてください</div>
+  </div>
+
+  <!-- 処理用の隠しCanvas -->
+  <canvas id="canvas" style="display:none;"></canvas>
+
+  <script>
+    let worker;
+    let isProcessing = false;
+
+    async function startApp() {
+      document.getElementById('start-btn').style.display = 'none';
+      const video = document.getElementById('video');
+      
+      // スマホの外カメラを取得
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { exact: "environment" } }
+        });
+        video.srcObject = stream;
+      } catch (e) {
+        // 外カメラが指定できない場合は標準カメラ
+        const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+        video.srcObject = stream;
+      }
+
+      // OCRワーカー初期化 (日本語)
+      document.getElementById('ans-text').innerText = "OCRエンジン初期化中...";
+      worker = await Tesseract.createWorker('jpn');
+      
+      document.getElementById('ans-text').innerText = "枠内に指示を映してください";
+      
+      // ループ処理スタート (0.5秒おきに解析)
+      setInterval(captureAndProcess, 500);
+    }
+
+    async function captureAndProcess() {
+      if (isProcessing) return;
+      isProcessing = true;
+
+      const video = document.getElementById('video');
+      const canvas = document.getElementById('canvas');
+      const ctx = canvas.getContext('2d');
+
+      if (video.readyState !== video.HAVE_ENOUGH_DATA) {
+        isProcessing = false;
+        return;
+      }
+
+      // 画面のサイズに合わせて枠（ROI）部分だけクロップ
+      const vW = video.videoWidth;
+      const vH = video.videoHeight;
+      const roiX = vW * 0.1;
+      const roiY = vH * 0.15;
+      const roiW = vW * 0.8;
+      const roiH = vH * 0.4;
+
+      canvas.width = roiW;
+      canvas.height = roiH;
+
+      ctx.drawImage(video, roiX, roiY, roiW, roiH, 0, 0, roiW, roiH);
+
+      // OCR認識の実行
+      try {
+        const { data: { text } } = await worker.recognize(canvas);
+        const cleanText = text.replace(/\s+/g, '');
+        
+        if (cleanText.length > 0) {
+          document.getElementById('read-text').innerText = "読み取り: " + cleanText;
+          const answer = parseInstruction(cleanText);
+          document.getElementById('ans-text').innerText = answer;
+        }
+      } catch (err) {
+        console.error(err);
+      }
+
+      isProcessing = false;
+    }
+
+    // 判定コアロジック (日本語テキスト解析)
+    function parseInstruction(text) {
+      let left = "そのまま", right = "そのまま";
+      
+      // 1. 数字の大小判定 (例: 5 8 大きい方)
+      const nums = text.match(/\d+/g);
+      if (nums && nums.length >= 2) {
+        const n1 = parseInt(nums[0]), n2 = parseInt(nums[1]);
+        const target = (text.includes("大") || text.includes("高")) ? Math.max(n1, n2) : Math.min(n1, n2);
+        
+        left = (n1 === target) ? "上げろ！" : "下げろ！";
+        right = (n1 === target) ? "下げろ！" : "上げろ！";
+
+        if (text.includes("な") || text.includes("逆") || text.includes("反対")) {
+          left = (left === "上げろ！") ? "下げろ！" : "上げろ！";
+          right = (right === "上げろ！") ? "下げろ！" : "上げろ！";
+        }
+        return `左: ${left} / 右: ${right}`;
+      }
+
+      // 2. 直接指示判定 (例: 左手下げて右手挙げろ)
+      const isReverse = text.includes("な") || text.includes("逆") || text.includes("反対");
+
+      if (text.includes("左")) {
+        if (text.includes("上") || text.includes("挙")) left = isReverse ? "下げろ！" : "上げろ！";
+        if (text.includes("下") || text.includes("降")) left = isReverse ? "上げろ！" : "下げろ！";
+      }
+
+      if (text.includes("右")) {
+        if (text.includes("上") || text.includes("挙")) right = isReverse ? "下げろ！" : "上げろ！";
+        if (text.includes("下") || text.includes("降")) right = isReverse ? "上げろ！" : "下げろ！";
+      }
+
+      return `左: ${left} | 右: ${right}`;
+    }
+  </script>
+</body>
+</html>
